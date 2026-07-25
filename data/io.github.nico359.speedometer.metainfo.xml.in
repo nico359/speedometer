@@ -22,12 +22,6 @@
   <url type="vcs-browser">https://github.com/nico359/speedometer</url>
   <url type="bugtracker">https://github.com/nico359/speedometer/issues</url>
 
-  <recommends>
-    <display_length compare="ge">360</display_length>
-    <control>touch</control>
-    <control>keyboard</control>
-    <control>pointing</control>
-  </recommends>
   <supports>
     <control>touch</control>
     <control>keyboard</control>
@@ -59,6 +53,16 @@
 
 
   <releases>
+    <release version="0.3.1" date="2026-07-25">
+      <description translate="no">
+        <p>Accelerometer stability</p>
+        <ul>
+          <li>Added session restart if 5 consecutive readings fail</li>
+          <li>Gyroscope polling should work correctly now</li>
+          <li>Added sensor session cleanup</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-06-03">
       <description translate="no">
         <p>Attempt at sensor fusion.</p>
