@@ -124,7 +124,7 @@ async fn watch_imu(sender: &Sender<ImuData>) -> zbus::Result<()> {
     }
 
     // sensorfw on this device (hybris adaptor) does not emit streaming
-    // dataAvailable D-Bus signals. Poll the xyz property directly instead.
+    // dataAvailable D-Bus signals. Poll sensor values directly instead.
     // 80 ms interval → ~12.5 Hz, matches the sensor's default data rate.
     const POLL_MS: u64 = 80;
     const ALPHA: f64 = 0.990;         // LP filter α for gravity estimation (~8s time constant at 80ms poll)
@@ -133,88 +133,127 @@ async fn watch_imu(sender: &Sender<ImuData>) -> zbus::Result<()> {
 
     let mut gravity: Option<(f64, f64, f64)> = None;
     let mut last_accel_ts: u64 = 0;
-    let _ = pid; // suppress unused warning if pid isn't used elsewhere
+    let mut consecutive_accel_errs: u32 = 0;
 
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
+    // Use a closure so we can clean up sessions on both normal exit and error.
+    let result = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
 
-        // Poll gyroscope first so we have up-to-date angular velocity.
-        let gyro_rads = if gyro_session.is_some() {
-            match conn.call_method(
+            // Poll gyroscope first so we have up-to-date angular velocity.
+            // The gyroscope interface uses "value" where the accelerometer uses "xyz".
+            let gyro_rads = if gyro_session.is_some() {
+                match conn.call_method(
+                    Some("com.nokia.SensorService"),
+                    "/SensorManager/gyroscopesensor",
+                    Some("local.GyroscopeSensor"),
+                    "value",
+                    &(),
+                ).await {
+                    Ok(reply) => {
+                        if let Ok((_, gx, gy, gz)) = reply.body().deserialize::<(u64, f64, f64, f64)>() {
+                            let rx = gx * MDPS_TO_RADS;
+                            let ry = gy * MDPS_TO_RADS;
+                            let rz = gz * MDPS_TO_RADS;
+                            (rx * rx + ry * ry + rz * rz).sqrt()
+                        } else { 0.0 }
+                    }
+                    Err(_) => 0.0,
+                }
+            } else {
+                0.0
+            };
+
+            // Poll accelerometer.
+            let reply = match conn.call_method(
                 Some("com.nokia.SensorService"),
-                "/SensorManager/gyroscopesensor",
-                Some("local.GyroscopeSensor"),
+                "/SensorManager/accelerometersensor",
+                Some("local.AccelerometerSensor"),
                 "xyz",
                 &(),
             ).await {
-                Ok(reply) => {
-                    if let Ok((_, gx, gy, gz)) = reply.body().deserialize::<(u64, f64, f64, f64)>() {
-                        let rx = gx * MDPS_TO_RADS;
-                        let ry = gy * MDPS_TO_RADS;
-                        let rz = gz * MDPS_TO_RADS;
-                        (rx * rx + ry * ry + rz * rz).sqrt()
-                    } else { 0.0 }
+                Ok(r) => {
+                    consecutive_accel_errs = 0;
+                    r
                 }
-                Err(_) => 0.0,
-            }
-        } else {
-            0.0
-        };
+                Err(e) => {
+                    consecutive_accel_errs += 1;
+                    eprintln!("IMU: accel xyz error ({} consecutive): {e}", consecutive_accel_errs);
+                    // After 5 consecutive failures (~0.4 s), assume the session
+                    // is dead and reconnect.
+                    if consecutive_accel_errs >= 5 {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            };
 
-        // Poll accelerometer.
-        let reply = match conn.call_method(
-            Some("com.nokia.SensorService"),
-            "/SensorManager/accelerometersensor",
-            Some("local.AccelerometerSensor"),
-            "xyz",
-            &(),
-        ).await {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+            let (ts, x_mg, y_mg, z_mg): (u64, f64, f64, f64) = match reply.body().deserialize() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
 
-        let (ts, x_mg, y_mg, z_mg): (u64, f64, f64, f64) = match reply.body().deserialize() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        // Skip duplicate timestamps — sensor hasn't updated yet, hold last value.
-        if ts == last_accel_ts {
-            continue;
-        }
-        last_accel_ts = ts;
-
-        let (x, y, z) = (x_mg * MG_TO_MS2, y_mg * MG_TO_MS2, z_mg * MG_TO_MS2);
-
-        let g = match &mut gravity {
-            None => {
-                gravity = Some((x, y, z));
+            // Skip duplicate timestamps — sensor hasn't updated yet, hold last value.
+            if ts == last_accel_ts {
                 continue;
             }
-            Some(g) => {
-                g.0 = ALPHA * g.0 + (1.0 - ALPHA) * x;
-                g.1 = ALPHA * g.1 + (1.0 - ALPHA) * y;
-                g.2 = ALPHA * g.2 + (1.0 - ALPHA) * z;
-                *g
+            last_accel_ts = ts;
+
+            let (x, y, z) = (x_mg * MG_TO_MS2, y_mg * MG_TO_MS2, z_mg * MG_TO_MS2);
+
+            let g = match &mut gravity {
+                None => {
+                    gravity = Some((x, y, z));
+                    continue;
+                }
+                Some(g) => {
+                    g.0 = ALPHA * g.0 + (1.0 - ALPHA) * x;
+                    g.1 = ALPHA * g.1 + (1.0 - ALPHA) * y;
+                    g.2 = ALPHA * g.2 + (1.0 - ALPHA) * z;
+                    *g
+                }
+            };
+
+            let (lx, ly, lz) = (x - g.0, y - g.1, z - g.2);
+            let linear_ms2 = (lx * lx + ly * ly + lz * lz).sqrt();
+
+            let data = ImuData {
+                linear_ms2,
+                accel_x_ms2: lx,
+                accel_y_ms2: ly,
+                accel_z_ms2: lz,
+                gyro_rads,
+            };
+            match sender.try_send(data) {
+                Ok(_) => {}
+                Err(async_channel::TrySendError::Full(_)) => {} // UI busy — drop this sample
+                Err(async_channel::TrySendError::Closed(_)) => return Ok(()),
             }
-        };
-
-        let (lx, ly, lz) = (x - g.0, y - g.1, z - g.2);
-        let linear_ms2 = (lx * lx + ly * ly + lz * lz).sqrt();
-
-        let data = ImuData {
-            linear_ms2,
-            accel_x_ms2: lx,
-            accel_y_ms2: ly,
-            accel_z_ms2: lz,
-            gyro_rads,
-        };
-        match sender.try_send(data) {
-            Ok(_) => {}
-            Err(async_channel::TrySendError::Full(_)) => {} // UI busy — drop this sample
-            Err(async_channel::TrySendError::Closed(_)) => break, // receiver dropped — UI is gone
         }
+    }.await;
+
+    // Clean up sessions regardless of how we exited.
+    stop_and_release(&conn, "accelerometersensor", "/SensorManager/accelerometersensor", "local.AccelerometerSensor", accel_session, pid).await;
+    if let Some(sid) = gyro_session {
+        stop_and_release(&conn, "gyroscopesensor", "/SensorManager/gyroscopesensor", "local.GyroscopeSensor", sid, pid).await;
     }
 
-    Ok(())
+    result
+}
+
+async fn stop_and_release(conn: &Connection, _name: &str, path: &str, iface: &str, session_id: i32, pid: i64) {
+    let _ = conn.call_method(
+        Some("com.nokia.SensorService"),
+        path,
+        Some(iface),
+        "stop",
+        &(session_id,),
+    ).await;
+    let _ = conn.call_method(
+        Some("com.nokia.SensorService"),
+        "/SensorManager",
+        Some("local.SensorManager"),
+        "releaseSensor",
+        &(_name, session_id, pid),
+    ).await;
 }
