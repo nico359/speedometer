@@ -54,12 +54,22 @@ mod imp {
     pub struct SpeedometerWindow {
         #[template_child]
         pub speedometer_area: TemplateChild<gtk::DrawingArea>,
+        #[template_child]
+        pub toast_overlay: TemplateChild<adw::ToastOverlay>,
 
         pub altitude: Cell<f64>,
         pub accuracy: Cell<f64>,
         pub has_fix: Cell<bool>,
         pub latitude: Cell<f64>,
         pub longitude: Cell<f64>,
+
+        // Trip meter. Starts on first good fix; distance accumulates from
+        // speed × dt while moving (≥ 3 km/h) so GPS jitter at standstill
+        // doesn't inflate it. Tap the trip row to reset.
+        pub trip_start_us:  Cell<i64>,  // monotonic time at trip start; 0 = not started
+        pub trip_last_us:   Cell<i64>,  // monotonic time of last counted sample
+        pub trip_dist_km:   Cell<f64>,
+        pub trip_max_kmh:   Cell<f64>,
 
         // Speed needle animation state (exponential moving average)
         pub speed_displayed: Cell<f64>,  // current smoothed value drawn on screen
@@ -116,6 +126,35 @@ mod imp {
             self.search_start_us.set(glib::monotonic_time());
             self.time_to_fix_s.set(-1);
 
+            // Tap on the canvas: coordinates row copies to clipboard,
+            // trip row resets the trip meter.
+            let gesture = gtk::GestureClick::new();
+            let win_weak_g = obj.downgrade();
+            gesture.connect_released(move |_, _, x, y| {
+                let Some(win) = win_weak_g.upgrade() else { return };
+                let imp = win.imp();
+                let area = &imp.speedometer_area;
+                let w = area.width() as f64;
+                let h = area.height() as f64;
+                if let Some(row) = info_row_at(w, h, x, y) {
+                    match row {
+                        InfoRow::Coordinates => {
+                            let text = format!("{:.5}, {:.5}", imp.latitude.get(), imp.longitude.get());
+                            area.clipboard().set_text(&text);
+                            imp.toast_overlay.add_toast(adw::Toast::new("Coordinates copied"));
+                        }
+                        InfoRow::Trip => {
+                            imp.trip_start_us.set(0);
+                            imp.trip_dist_km.set(0.0);
+                            imp.trip_max_kmh.set(0.0);
+                            imp.trip_last_us.set(0);
+                            imp.toast_overlay.add_toast(adw::Toast::new("Trip reset"));
+                        }
+                    }
+                }
+            });
+            self.speedometer_area.add_controller(gesture);
+
             // Wire up the DrawingArea draw callback.
             let win_weak = obj.downgrade();
             self.speedometer_area.set_draw_func(move |_, cr, width, height| {
@@ -137,6 +176,13 @@ mod imp {
                         imp.longitude.get(),
                         elapsed_s,
                         imp.use_mph.get(),
+                        if imp.trip_start_us.get() != 0 {
+                            (glib::monotonic_time() - imp.trip_start_us.get()) / 1_000_000
+                        } else {
+                            -1
+                        },
+                        imp.trip_dist_km.get(),
+                        imp.trip_max_kmh.get(),
                         cr,
                         width,
                         height,
@@ -171,6 +217,30 @@ mod imp {
                             imp.time_to_fix_s.set(elapsed);
                         }
                         imp.prev_has_fix.set(good_fix);
+
+                        // Trip meter: starts on first good fix.
+                        if good_fix {
+                            let now_us = glib::monotonic_time();
+                            if imp.trip_start_us.get() == 0 {
+                                imp.trip_start_us.set(now_us);
+                                imp.trip_last_us.set(now_us);
+                            }
+                            // Count only while moving so red lights and GPS
+                            // standstill jitter don't poison distance/average.
+                            if data.speed_kmh >= 3.0 {
+                                let last = imp.trip_last_us.get();
+                                imp.trip_last_us.set(now_us);
+                                if last != 0 {
+                                    let dt_h = (now_us - last).max(0) as f64 / 3.6e12;
+                                    if dt_h < 0.01 { // discard gaps > 36 s (signal loss)
+                                        imp.trip_dist_km.set(imp.trip_dist_km.get() + data.speed_kmh * dt_h);
+                                    }
+                                }
+                                if data.speed_kmh > imp.trip_max_kmh.get() {
+                                    imp.trip_max_kmh.set(data.speed_kmh);
+                                }
+                            }
+                        }
 
                         set_speed_target(imp, data.speed_kmh);
                         imp.altitude.set(data.altitude_m);
@@ -237,6 +307,50 @@ fn set_speed_target(imp: &imp::SpeedometerWindow, new_target: f64) {
     imp.speed_target.set(new_target);
 }
 
+// ── Tap targets ──────────────────────────────────────────────────────────────
+
+/// Rows in the info panel that react to taps.
+enum InfoRow {
+    Coordinates,
+    Trip,
+}
+
+/// Scale text to window width rather than dial size. On wide-but-short
+/// landscape windows the dial is capped by height, which would shrink the
+/// text below readability even though there's plenty of horizontal room.
+fn text_scale(size: f64, w: f64) -> f64 {
+    size.max(w * 0.45)
+}
+
+/// Map a tap position to an info row. Mirrors the layout math of
+/// draw_portrait/draw_landscape; returns None outside both rows.
+fn info_row_at(w: f64, h: f64, _x: f64, y: f64) -> Option<InfoRow> {
+    let (top, row_gap) = if w > h {
+        let size = (w / 2.0 * 0.90).min(h * 0.90);
+        (h * 0.40, text_scale(size, w) * 0.075)
+    } else {
+        let top_margin = h * 0.17;
+        let bot_margin = h * 0.22;
+        let usable_h   = h - top_margin - bot_margin;
+        let size = w.min(usable_h / 0.84);
+        let cy = top_margin + usable_h / 2.0;
+        let panel_top = cy + size * 0.42 + size * 0.038 * 1.2 + size * 0.06;
+        let band_center_y = (panel_top + h) / 2.0;
+        (band_center_y - text_scale(size, w) * 0.075 * 1.75, text_scale(size, w) * 0.075)
+    };
+
+    // Coordinates occupy rows 1–2, trip row 3. Half a row of slack on top.
+    let rel = y - (top + row_gap * 0.5);
+    if rel < 0.0 {
+        return None;
+    }
+    match (rel / row_gap) as u32 {
+        0 | 1 => Some(InfoRow::Coordinates),
+        2 => Some(InfoRow::Trip),
+        _ => None,
+    }
+}
+
 // ── Cairo drawing ─────────────────────────────────────────────────────────────
 
 /// Top-level draw function called on every frame.
@@ -250,6 +364,9 @@ fn draw_speedometer(
     longitude: f64,
     elapsed_s: i64,
     use_mph: bool,
+    trip_s: i64,
+    trip_km: f64,
+    trip_max: f64,
     cr: &gtk::cairo::Context,
     width: i32,
     height: i32,
@@ -261,13 +378,14 @@ fn draw_speedometer(
     cr.paint().ok();
 
     if w > h {
-        draw_landscape(speed, altitude, accuracy, has_fix, latitude, longitude, elapsed_s, use_mph, cr, w, h);
+        draw_landscape(speed, altitude, accuracy, has_fix, latitude, longitude, elapsed_s, use_mph, trip_s, trip_km, trip_max, cr, w, h);
     } else {
-        draw_portrait(speed, altitude, accuracy, has_fix, latitude, longitude, elapsed_s, use_mph, cr, w, h);
+        draw_portrait(speed, altitude, accuracy, has_fix, latitude, longitude, elapsed_s, use_mph, trip_s, trip_km, trip_max, cr, w, h);
     }
 }
 
 /// Portrait layout: GPS indicator above the dial, info panel below.
+#[allow(clippy::too_many_arguments)]
 fn draw_portrait(
     speed: f64,
     altitude: f64,
@@ -277,6 +395,9 @@ fn draw_portrait(
     longitude: f64,
     elapsed_s: i64,
     use_mph: bool,
+    trip_s: i64,
+    trip_km: f64,
+    trip_max: f64,
     cr: &gtk::cairo::Context,
     w: f64,
     h: f64,
@@ -300,22 +421,23 @@ fn draw_portrait(
     // GPS status indicator sits in the top margin band, anchored to top_margin
     // so it scales correctly instead of being fixed at h*0.05.
     let dot_cy = top_margin * 0.38;
-    draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx, dot_cy, size);
+    draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx, dot_cy, text_scale(size, w));
 
     // Info panel starts just below the dial background circle.
     let r           = size * 0.42;
     let track_width = size * 0.038;
     let panel_top = cy + r + track_width * 1.2 + size * 0.06;
-    let row_gap   = size * 0.075;
+    let row_gap   = text_scale(size, w) * 0.075;
 
     let band_center_y = (panel_top + h) / 2.0;
 
-    // Info labels fill the bottom band.
-    let text_top = band_center_y - row_gap * 2.0;
-    draw_info_labels(altitude, latitude, longitude, has_fix, cr, cx, text_top, row_gap, size);
+    // Info labels fill the bottom band (3 rows + trip row → centre on 3.5 gaps).
+    let text_top = band_center_y - row_gap * 1.75;
+    draw_info_labels(altitude, latitude, longitude, has_fix, use_mph, trip_s, trip_km, trip_max, cr, cx, text_top, row_gap, text_scale(size, w));
 }
 
 /// Landscape layout: dial on the left half, GPS / altitude / coordinates on the right.
+#[allow(clippy::too_many_arguments)]
 fn draw_landscape(
     speed: f64,
     altitude: f64,
@@ -325,6 +447,9 @@ fn draw_landscape(
     longitude: f64,
     elapsed_s: i64,
     use_mph: bool,
+    trip_s: i64,
+    trip_km: f64,
+    trip_max: f64,
     cr: &gtk::cairo::Context,
     w: f64,
     h: f64,
@@ -348,11 +473,11 @@ fn draw_landscape(
     // Info column centred in the right half.
     let cx_info = half_w + half_w / 2.0;
     let dot_cy  = h * 0.15;
-    draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx_info, dot_cy, size);
+    draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx_info, dot_cy, text_scale(size, w));
 
-    let row_gap  = size * 0.075;
+    let row_gap  = text_scale(size, w) * 0.075;
     let info_top = h * 0.40;
-    draw_info_labels(altitude, latitude, longitude, has_fix, cr, cx_info, info_top, row_gap, size);
+    draw_info_labels(altitude, latitude, longitude, has_fix, use_mph, trip_s, trip_km, trip_max, cr, cx_info, info_top, row_gap, text_scale(size, w));
 }
 
 // ── Shared drawing helpers ────────────────────────────────────────────────────
@@ -574,11 +699,16 @@ fn draw_gps_status(
 
 /// Draws the altitude and coordinate rows, starting at panel_top,
 /// horizontally centred at cx.  No-ops when has_fix is false.
+#[allow(clippy::too_many_arguments)]
 fn draw_info_labels(
     altitude: f64,
     latitude: f64,
     longitude: f64,
     has_fix: bool,
+    use_mph: bool,
+    trip_s: i64,
+    trip_km: f64,
+    trip_max: f64,
     cr: &gtk::cairo::Context,
     cx: f64,
     panel_top: f64,
@@ -618,6 +748,32 @@ fn draw_info_labels(
     if let Ok(ext) = cr.text_extents(&lon_str) {
         cr.move_to(cx - ext.width() / 2.0 - ext.x_bearing(), panel_top + row_gap * 2.0);
         cr.show_text(&lon_str).ok();
+    }
+
+    // ── Trip (tap to reset) ────────────────────────────────────────────────
+    if trip_s >= 0 {
+        let (dist, max, unit) = if use_mph {
+            (trip_km * 0.621_371, trip_max * 0.621_371, "mph")
+        } else {
+            (trip_km, trip_max, "km/h")
+        };
+        let avg = if trip_s > 0 { dist / (trip_s as f64 / 3600.0) } else { 0.0 };
+        let trip_str = format!(
+            "Trip {:02}:{:02}:{:02}  {:.1} {}  Ø {:.0}  max {:.0} {}",
+            trip_s / 3600, (trip_s % 3600) / 60, trip_s % 60,
+            dist, if use_mph { "mi" } else { "km" }, avg, max, unit,
+        );
+        cr.set_font_size(size * 0.042);
+        cr.set_source_rgb(0.50, 0.52, 0.56);
+        if let Ok(ext) = cr.text_extents(&trip_str) {
+            let tx = cx - ext.width() / 2.0 - ext.x_bearing();
+            cr.move_to(tx, panel_top + row_gap * 3.0);
+            cr.show_text(&trip_str).ok();
+            // Reset affordance after the text.
+            cr.set_source_rgb(0.42, 0.44, 0.48);
+            cr.move_to(tx + ext.x_bearing() + ext.width() + row_gap * 0.4, panel_top + row_gap * 3.0);
+            cr.show_text("↺").ok();
+        }
     }
 }
 

@@ -21,9 +21,13 @@
           </object>
         </child>
         <property name="content">
-          <object class="GtkDrawingArea" id="speedometer_area">
-            <property name="hexpand">True</property>
-            <property name="vexpand">True</property>
+          <object class="AdwToastOverlay" id="toast_overlay">
+            <property name="child">
+              <object class="GtkDrawingArea" id="speedometer_area">
+                <property name="hexpand">True</property>
+                <property name="vexpand">True</property>
+              </object>
+            </property>
           </object>
         </property>
       </object>
