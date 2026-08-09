@@ -19,7 +19,6 @@
  */
 
 mod application;
-mod imu;
 mod config;
 mod location;
 mod window;

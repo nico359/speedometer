@@ -13,14 +13,12 @@ For informational purposes only. Speed readings are GPS-based and approximate - 
 - Altitude
 - Coordinates
 - Switch between km/h and mph (top right menu button)
-- G-Force meter - depends on sensorfw/halium, only tested on Furiphone FLX1s (also top right menu button)
 - Somewhat adaptive design for desktop usage if you happen to have a compatible GPS receiver
 
 ## Screenshots
 
 <div style="display: flex; flex-wrap: wrap; gap: 20px;">
   <img src="data/portrait.png" width="200" style="flex: 1; min-width: 250px;" />
-  <img src="data/accelerometer.png" width="200" style="flex: 1; min-width: 250px;" />
   <img src="data/no_fix.png" width="200" style="flex: 1; min-width: 250px;" />
   <img src="data/landscape.png"  width="600" style="flex: 1; min-width: 250px;" />
 </div>

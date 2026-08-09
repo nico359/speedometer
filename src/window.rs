@@ -22,7 +22,6 @@ use std::cell::Cell;
 use std::f64::consts::PI;
 
 use gtk::prelude::*;
-use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gio, glib};
 use glib::prelude::ToVariant;
@@ -74,25 +73,6 @@ mod imp {
 
         // Unit preference
         pub use_mph: Cell<bool>,
-
-        // IMU-assisted speed fusion.
-        // Between GPS fixes the accel integrates Δv; GPS re-anchors on every fix.
-        // Gyro-based corner suppression prevents centripetal force from
-        // being wrongly integrated as braking during turns.
-        pub accel_base_speed: Cell<f64>,  // GPS speed at last fix (km/h)
-        pub accel_delta:      Cell<f64>,  // integrated Δv since last GPS fix (km/h)
-        pub accel_last_ts:    Cell<i64>,  // glib::monotonic_time() at last accel sample (µs)
-        pub accel_has_gps:    Cell<bool>, // true once GPS has delivered a valid fix
-        pub accel_enabled:    Cell<bool>, // whether IMU assist is active (user toggle)
-
-        // G-force display state.
-        // Raw values are updated on every IMU sample regardless of the fusion
-        // toggle, so the G-meter always shows live sensor data.
-        // Smoothed values are advanced each frame by the 60 fps ticker.
-        pub gforce_x_raw: Cell<f64>, // lateral G  (accel_x / 9.81), sensor frame
-        pub gforce_y_raw: Cell<f64>, // longitudinal G (accel_y / 9.81), sensor frame
-        pub gforce_x:     Cell<f64>, // EMA-smoothed lateral G for display
-        pub gforce_y:     Cell<f64>, // EMA-smoothed longitudinal G for display
     }
 
     #[glib::object_subclass]
@@ -132,62 +112,6 @@ mod imp {
             });
             obj.add_action(&action_unit);
 
-            // Stateful toggle action for accelerometer assist.
-            // Load persisted value from GSettings (default: false).
-            let settings = gio::Settings::new("io.github.nico359.speedometer");
-            let saved_accel = settings.boolean("accel-enabled");
-            self.accel_enabled.set(saved_accel);
-            let action_accel = gio::SimpleAction::new_stateful(
-                "accel-enabled",
-                None,
-                &saved_accel.to_variant(),
-            );
-            let win_weak_ac = obj.downgrade();
-            let settings_ac = settings.clone();
-            action_accel.connect_activate(move |action, _| {
-                if let Some(win) = win_weak_ac.upgrade() {
-                    let current = action.state()
-                        .and_then(|v| v.get::<bool>())
-                        .unwrap_or(false);
-                    let next = !current;
-                    let imp = win.imp();
-
-                    if !next {
-                        // Disabling: immediate, no dialog.
-                        action.set_state(&false.to_variant());
-                        imp.accel_enabled.set(false);
-                        imp.accel_delta.set(0.0);
-                        settings_ac.set_boolean("accel-enabled", false).ok();
-                        return;
-                    }
-
-                    // Enabling: show a confirmation dialog first.
-                    let dialog = adw::AlertDialog::new(
-                        Some("Enable Accelerometer Assist?"),
-                        Some("⚠️ Experimental feature\n\nThis uses the accelerometer to improve speed readings between GPS updates and to show the G-force meter.\n\nRequirements:\n• Phone must be held upright in portrait orientation\n• Requires Halium/sensorfw (device-specific)\n\nReadings may be inaccurate or unavailable on other devices or orientations."),
-                    );
-                    dialog.add_response("cancel", "Cancel");
-                    dialog.add_response("enable", "Enable");
-                    dialog.set_response_appearance("enable", adw::ResponseAppearance::Suggested);
-
-                    let action_weak = glib::WeakRef::new();
-                    action_weak.set(Some(action));
-                    let win_weak2 = win.downgrade();
-                    let settings2 = settings_ac.clone();
-                    dialog.connect_response(None, move |_, response| {
-                        if response == "enable" {
-                            if let (Some(a), Some(w)) = (action_weak.upgrade(), win_weak2.upgrade()) {
-                                a.set_state(&true.to_variant());
-                                w.imp().accel_enabled.set(true);
-                                settings2.set_boolean("accel-enabled", true).ok();
-                            }
-                        }
-                    });
-                    dialog.present(Some(&win));
-                }
-            });
-            obj.add_action(&action_accel);
-
             // Start the search timer immediately on construction.
             self.search_start_us.set(glib::monotonic_time());
             self.time_to_fix_s.set(-1);
@@ -213,9 +137,6 @@ mod imp {
                         imp.longitude.get(),
                         elapsed_s,
                         imp.use_mph.get(),
-                        imp.gforce_x.get(),
-                        imp.gforce_y.get(),
-                        imp.accel_enabled.get(),
                         cr,
                         width,
                         height,
@@ -251,11 +172,6 @@ mod imp {
                         }
                         imp.prev_has_fix.set(good_fix);
 
-                        // Update IMU fusion anchor on every GPS fix.
-                        imp.accel_base_speed.set(data.speed_kmh);
-                        imp.accel_delta.set(0.0);
-                        imp.accel_has_gps.set(good_fix);
-
                         set_speed_target(imp, data.speed_kmh);
                         imp.altitude.set(data.altitude_m);
                         imp.accuracy.set(data.accuracy_m);
@@ -267,94 +183,7 @@ mod imp {
                 }
             });
 
-            // IMU channel: fills in speed between GPS fixes with gyro-aided
-            // corner suppression.  Capacity 1: the IMU thread uses try_send and
-            // drops samples when the UI is busy rather than blocking the sensor
-            // poll loop.  We only ever care about the most recent reading anyway.
-            let (imu_sender, imu_receiver) =
-                async_channel::bounded::<crate::imu::ImuData>(1);
-
-            crate::imu::start_imu_watching(imu_sender);
-
-            let win_weak_a = obj.downgrade();
-            glib::MainContext::default().spawn_local(async move {
-                // Rolling EMA of raw Z to filter road vibration before integration.
-                // alpha=0.33 ≈ 5-sample window; vibration noise averages out while
-                // sustained acceleration/braking trends survive.
-                let mut z_ema: f64 = 0.0;
-                while let Ok(data) = imu_receiver.recv().await {
-                    if let Some(win) = win_weak_a.upgrade() {
-                        let imp = win.imp();
-
-                    // Always update G-force display regardless of GPS or toggle state.
-                    // Phone is mounted upright: X = lateral, Z = longitudinal (forward/back).
-                    const G: f64 = 9.81;
-                    imp.gforce_x_raw.set(data.accel_x_ms2 / G);
-                    imp.gforce_y_raw.set(-data.accel_z_ms2 / G); // negated: forward accel = positive G
-
-                    // Fusion requires a GPS fix and the IMU assist toggle to be enabled.
-                    if !imp.accel_has_gps.get() || !imp.accel_enabled.get() {
-                            imp.accel_last_ts.set(0); // reset so dt is clean on re-enable
-                            z_ema = 0.0;
-                            continue;
-                        }
-
-                        let now_us = glib::monotonic_time();
-                        let last_ts = imp.accel_last_ts.get();
-                        imp.accel_last_ts.set(now_us);
-
-                        if last_ts == 0 { continue; }
-
-                        let dt_s = (now_us - last_ts).max(0) as f64 / 1_000_000.0;
-                        if dt_s <= 0.0 || dt_s > 0.5 { continue; }
-
-                        // GPS must show some speed before we trust accel integration.
-                        // At standstill GPS has priority — don't let vibration creep in.
-                        if imp.accel_base_speed.get() < 2.0 {
-                            imp.accel_delta.set(0.0);
-                            continue;
-                        }
-
-                        // Use only the longitudinal component (forward/back axis).
-                        // Smooth with a short EMA (~5-sample window) to cancel road
-                        // vibration (~±1.5 m/s² at highway speed) while keeping real
-                        // acceleration/braking trends. -z = forward (upright phone).
-                        const Z_EMA_ALPHA: f64 = 0.50;
-                        z_ema = Z_EMA_ALPHA * data.accel_z_ms2 + (1.0 - Z_EMA_ALPHA) * z_ema;
-                        let fwd_ms2 = -z_ema;
-
-                        // Threshold: ignore anything below 0.3 m/s² on the smoothed axis.
-                        const THRESHOLD: f64 = 0.3;
-
-                        if fwd_ms2.abs() < THRESHOLD {
-                            // Below threshold: decay delta back toward 0.
-                            let decay = imp.accel_delta.get() * 0.92_f64.powf(dt_s / 0.08);
-                            imp.accel_delta.set(decay);
-                            continue;
-                        }
-
-                        // Gyro-based corner suppression.
-                        // Below GYRO_LO rad/s: straight line → full accel weight.
-                        // Above GYRO_HI rad/s: clear turn → suppress entirely.
-                        const GYRO_LO: f64 = 0.10;
-                        const GYRO_HI: f64 = 0.30;
-                        let weight = 1.0 - ((data.gyro_rads - GYRO_LO) / (GYRO_HI - GYRO_LO))
-                            .clamp(0.0, 1.0);
-
-                        if weight < 0.01 { continue; }
-
-                        // Convert: m/s² × s × weight × 3.6 → km/h change
-                        let delta_kmh = fwd_ms2 * dt_s * weight * 3.6;
-                        let new_delta = (imp.accel_delta.get() + delta_kmh).clamp(-10.0, 10.0);
-                        imp.accel_delta.set(new_delta);
-
-                        let fused = (imp.accel_base_speed.get() + new_delta).max(0.0);
-                        set_speed_target(imp, fused);
-                    }
-                }
-            });
-
-            // 60 fps ticker: advance the EMA and redraw.
+            // 60 fps ticker: advance the spring and redraw.
             let win_weak3 = obj.downgrade();
             glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
                 if let Some(win) = win_weak3.upgrade() {
@@ -371,12 +200,6 @@ mod imp {
                     imp.needle_velocity.set(new_vel);
                     imp.speed_displayed.set((displayed + new_vel * DT).max(0.0));
 
-                    // G-force display smoothing (independent of speed fusion toggle).
-                    const GFORCE_ALPHA: f64 = 0.50;
-                    let gx_disp = imp.gforce_x.get();
-                    let gy_disp = imp.gforce_y.get();
-                    imp.gforce_x.set(gx_disp + (imp.gforce_x_raw.get() - gx_disp) * GFORCE_ALPHA);
-                    imp.gforce_y.set(gy_disp + (imp.gforce_y_raw.get() - gy_disp) * GFORCE_ALPHA);
                     imp.speedometer_area.queue_draw();
                     glib::ControlFlow::Continue
                 } else {
@@ -427,9 +250,6 @@ fn draw_speedometer(
     longitude: f64,
     elapsed_s: i64,
     use_mph: bool,
-    gforce_x: f64,
-    gforce_y: f64,
-    accel_enabled: bool,
     cr: &gtk::cairo::Context,
     width: i32,
     height: i32,
@@ -441,9 +261,9 @@ fn draw_speedometer(
     cr.paint().ok();
 
     if w > h {
-        draw_landscape(speed, altitude, accuracy, has_fix, latitude, longitude, elapsed_s, use_mph, gforce_x, gforce_y, accel_enabled, cr, w, h);
+        draw_landscape(speed, altitude, accuracy, has_fix, latitude, longitude, elapsed_s, use_mph, cr, w, h);
     } else {
-        draw_portrait(speed, altitude, accuracy, has_fix, latitude, longitude, elapsed_s, use_mph, gforce_x, gforce_y, accel_enabled, cr, w, h);
+        draw_portrait(speed, altitude, accuracy, has_fix, latitude, longitude, elapsed_s, use_mph, cr, w, h);
     }
 }
 
@@ -457,9 +277,6 @@ fn draw_portrait(
     longitude: f64,
     elapsed_s: i64,
     use_mph: bool,
-    gforce_x: f64,
-    gforce_y: f64,
-    accel_enabled: bool,
     cr: &gtk::cairo::Context,
     w: f64,
     h: f64,
@@ -492,24 +309,10 @@ fn draw_portrait(
     let row_gap   = size * 0.075;
 
     let band_center_y = (panel_top + h) / 2.0;
-    let available_h   = h - panel_top;
 
-    if accel_enabled {
-        // Split the info band vertically at ~40% from the left.
-        // G-force meter on the left, coordinate text on the right.
-        let gf_radius = (available_h * 0.32).min(w * 0.18);
-        let gf_cx     = w * 0.22;
-        draw_gforce_meter(gforce_x, gforce_y, cr, gf_cx, band_center_y, gf_radius);
-
-        // Text: 3 rows spanning 2×row_gap, centred at band_center_y.
-        let text_cx  = gf_cx + gf_radius + (w - gf_cx - gf_radius) / 2.0;
-        let text_top = band_center_y - row_gap;
-        draw_info_labels(altitude, latitude, longitude, has_fix, cr, text_cx, text_top, row_gap, size);
-    } else {
-        // Accel disabled: full-width info labels, G-meter hidden silently.
-        let text_top = band_center_y - row_gap * 2.0;
-        draw_info_labels(altitude, latitude, longitude, has_fix, cr, cx, text_top, row_gap, size);
-    }
+    // Info labels fill the bottom band.
+    let text_top = band_center_y - row_gap * 2.0;
+    draw_info_labels(altitude, latitude, longitude, has_fix, cr, cx, text_top, row_gap, size);
 }
 
 /// Landscape layout: dial on the left half, GPS / altitude / coordinates on the right.
@@ -522,9 +325,6 @@ fn draw_landscape(
     longitude: f64,
     elapsed_s: i64,
     use_mph: bool,
-    gforce_x: f64,
-    gforce_y: f64,
-    accel_enabled: bool,
     cr: &gtk::cairo::Context,
     w: f64,
     h: f64,
@@ -545,33 +345,14 @@ fn draw_landscape(
     cr.line_to(half_w, h * 0.92);
     cr.stroke().ok();
 
-    if accel_enabled {
-        // Right panel: split left/right so G-meter and text don't overlap.
-        // Left quarter of the right half → G-force meter.
-        // Right quarter of the right half → GPS status + coordinates.
-        let cx_gf   = half_w + half_w * 0.28;
-        let cx_info = half_w + half_w * 0.72;
+    // Info column centred in the right half.
+    let cx_info = half_w + half_w / 2.0;
+    let dot_cy  = h * 0.15;
+    draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx_info, dot_cy, size);
 
-        let dot_cy = h * 0.18;
-        draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx_info, dot_cy, size);
-
-        let gf_radius = (h * 0.30).min(half_w * 0.26);
-        let gf_cy = h * 0.50;
-        draw_gforce_meter(gforce_x, gforce_y, cr, cx_gf, gf_cy, gf_radius);
-
-        let info_top = h * 0.60;
-        let row_gap  = size * 0.075;
-        draw_info_labels(altitude, latitude, longitude, has_fix, cr, cx_info, info_top, row_gap, size);
-    } else {
-        // Accel disabled: single info column centred in the right half, G-meter hidden silently.
-        let cx_info = half_w + half_w / 2.0;
-        let dot_cy  = h * 0.15;
-        draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx_info, dot_cy, size);
-
-        let row_gap  = size * 0.075;
-        let info_top = h * 0.40;
-        draw_info_labels(altitude, latitude, longitude, has_fix, cr, cx_info, info_top, row_gap, size);
-    }
+    let row_gap  = size * 0.075;
+    let info_top = h * 0.40;
+    draw_info_labels(altitude, latitude, longitude, has_fix, cr, cx_info, info_top, row_gap, size);
 }
 
 // ── Shared drawing helpers ────────────────────────────────────────────────────
@@ -840,102 +621,3 @@ fn draw_info_labels(
     }
 }
 
-// ── G-force meter ─────────────────────────────────────────────────────────────
-
-/// Draws a 2-D bullseye G-force meter centred at (cx, cy).
-///
-/// `gx` is the lateral G-force (sensor X / 9.81) — typically left/right.
-/// `gy` is the longitudinal G-force (sensor Y / 9.81) — typically forward/back.
-/// `radius` is the display radius that corresponds to 1 G.
-///
-/// The dot colour transitions green → yellow → red with total G.
-/// A small status label (IDLE / ACC / BRAKE / TURN L / TURN R) is shown above the
-/// meter so the user can verify which axis does what while stationary/moving.
-///
-/// Note on sign conventions: the sensor axes depend on phone mounting orientation.
-/// The display is intentionally unlabelled so the user can verify empirically
-/// which direction moves the dot.
-fn draw_gforce_meter(
-    gx: f64,
-    gy: f64,
-    cr: &gtk::cairo::Context,
-    cx: f64,
-    cy: f64,
-    radius: f64,
-) {
-    let r = radius;
-    const THRESHOLD: f64 = 0.08; // G below which an axis is considered idle
-
-    // ── Background circle ──────────────────────────────────────────────────
-    cr.arc(cx, cy, r * 1.10, 0.0, 2.0 * PI);
-    cr.set_source_rgb(0.07, 0.07, 0.09);
-    cr.fill().ok();
-
-    // ── Concentric rings at 0.25 G, 0.5 G, 1.0 G ──────────────────────────
-    for (frac, alpha, lw) in &[
-        (1.00_f64, 0.65_f64, 0.040_f64),
-        (0.50_f64, 0.40_f64, 0.025_f64),
-        (0.25_f64, 0.28_f64, 0.018_f64),
-    ] {
-        cr.arc(cx, cy, r * frac, 0.0, 2.0 * PI);
-        cr.set_source_rgba(0.35, 0.35, 0.38, *alpha);
-        cr.set_line_width(r * lw);
-        cr.stroke().ok();
-    }
-
-    // ── Crosshairs ─────────────────────────────────────────────────────────
-    cr.set_source_rgba(0.32, 0.32, 0.35, 0.55);
-    cr.set_line_width(r * 0.018);
-    cr.move_to(cx - r, cy); cr.line_to(cx + r, cy); cr.stroke().ok();
-    cr.move_to(cx, cy - r); cr.line_to(cx, cy + r); cr.stroke().ok();
-
-    // ── Dot ────────────────────────────────────────────────────────────────
-    let total_g = (gx * gx + gy * gy).sqrt();
-    let dot_x = cx - gx.clamp(-1.0, 1.0) * r;
-    let dot_y = cy + gy.clamp(-1.0, 1.0) * r;
-
-    // Colour: green (low) → yellow (medium) → red (high), threshold at 0.5 G.
-    let (red, green) = if total_g <= 0.5 {
-        (total_g * 2.0, 1.0)
-    } else {
-        (1.0, 1.0 - (total_g - 0.5) * 2.0)
-    };
-    let green = green.clamp(0.0, 1.0);
-
-    cr.arc(dot_x, dot_y, r * 0.14, 0.0, 2.0 * PI);
-    cr.set_source_rgb(red, green, 0.05);
-    cr.fill().ok();
-
-    // Subtle glow ring around the dot.
-    cr.arc(dot_x, dot_y, r * 0.20, 0.0, 2.0 * PI);
-    cr.set_source_rgba(red, green, 0.05, 0.25);
-    cr.set_line_width(r * 0.05);
-    cr.stroke().ok();
-
-    // ── Status label ───────────────────────────────────────────────────────
-    let status = if total_g < THRESHOLD {
-        "IDLE"
-    } else if gy.abs() >= gx.abs() {
-        if gy > 0.0 { "ACC" } else { "BRAKE" }
-    } else {
-        if gx > 0.0 { "TURN R" } else { "TURN L" }
-    };
-
-    cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
-    cr.set_font_size(r * 0.30);
-    cr.set_source_rgb(0.52, 0.54, 0.58);
-    if let Ok(ext) = cr.text_extents(status) {
-        cr.move_to(cx - ext.width() / 2.0 - ext.x_bearing(), cy - r * 1.30);
-        cr.show_text(status).ok();
-    }
-
-    // ── Total-G readout ────────────────────────────────────────────────────
-    let g_str = format!("{:.2}g", total_g);
-    cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
-    cr.set_font_size(r * 0.28);
-    cr.set_source_rgb(0.45, 0.47, 0.50);
-    if let Ok(ext) = cr.text_extents(&g_str) {
-        cr.move_to(cx - ext.width() / 2.0 - ext.x_bearing(), cy + r * 1.38);
-        cr.show_text(&g_str).ok();
-    }
-}
