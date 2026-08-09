@@ -433,7 +433,7 @@ fn draw_portrait(
 
     // Info labels fill the bottom band (3 rows + trip row → centre on 3.5 gaps).
     let text_top = band_center_y - row_gap * 1.75;
-    draw_info_labels(altitude, latitude, longitude, has_fix, use_mph, trip_s, trip_km, trip_max, cr, cx, text_top, row_gap, text_scale(size, w));
+    draw_info_labels(altitude, latitude, longitude, has_fix, accuracy, use_mph, trip_s, trip_km, trip_max, cr, cx, text_top, row_gap, text_scale(size, w));
 }
 
 /// Landscape layout: dial on the left half, GPS / altitude / coordinates on the right.
@@ -473,11 +473,12 @@ fn draw_landscape(
     // Info column centred in the right half.
     let cx_info = half_w + half_w / 2.0;
     let dot_cy  = h * 0.15;
-    draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx_info, dot_cy, text_scale(size, w));
+    let ts = text_scale(size, w);
+    draw_gps_status(accuracy, has_fix, elapsed_s, cr, cx_info, dot_cy, ts);
 
-    let row_gap  = text_scale(size, w) * 0.075;
+    let row_gap  = ts * 0.075;
     let info_top = h * 0.40;
-    draw_info_labels(altitude, latitude, longitude, has_fix, use_mph, trip_s, trip_km, trip_max, cr, cx_info, info_top, row_gap, text_scale(size, w));
+    draw_info_labels(altitude, latitude, longitude, has_fix, accuracy, use_mph, trip_s, trip_km, trip_max, cr, cx_info, info_top, row_gap, ts);
 }
 
 // ── Shared drawing helpers ────────────────────────────────────────────────────
@@ -705,6 +706,7 @@ fn draw_info_labels(
     latitude: f64,
     longitude: f64,
     has_fix: bool,
+    accuracy: f64,
     use_mph: bool,
     trip_s: i64,
     trip_km: f64,
@@ -715,7 +717,9 @@ fn draw_info_labels(
     row_gap: f64,
     size: f64,
 ) {
-    if !has_fix {
+    // Hide until the fix is actually good — otherwise the rows sit on stale
+    // data and collide with the 3-line "searching" GPS status block.
+    if !has_fix || accuracy >= 10.0 {
         return;
     }
 
