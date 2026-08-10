@@ -11,15 +11,16 @@ For informational purposes only. Speed readings are GPS-based and approximate - 
 - Accuracy indicator that turns green once there is an actual GPS fix based on accuracy (because geoclue doesnt tell if it is just network or actual GPS location to my knowledge)
 - Analogue dial and numbers to show speed
 - Altitude
-- Coordinates
+- Coordinates (can be copied to clipboard by tapping)
+- Trip meter with time, distance, avg speed and max speed (can be reset by tapping)
 - Switch between km/h and mph (top right menu button)
 - Somewhat adaptive design for desktop usage if you happen to have a compatible GPS receiver
 
 ## Screenshots
 
 <div style="display: flex; flex-wrap: wrap; gap: 20px;">
+  <img src="data/desktop.png" width="600" style="flex: 1; min-width: 250px;" />
   <img src="data/portrait.png" width="200" style="flex: 1; min-width: 250px;" />
-  <img src="data/no_fix.png" width="200" style="flex: 1; min-width: 250px;" />
   <img src="data/landscape.png"  width="600" style="flex: 1; min-width: 250px;" />
 </div>
 
@@ -29,7 +30,7 @@ Inspired by [MOVEns](https://gitlab.com/_wilfridd/movens), an Ubuntu Touch App b
 
 ## AI Disclosure
 
-This application was built with the assistance of AI (GitHub Copilot CLI, Claude, DeepSeek).
+This application was built with the assistance of AI (GitHub Copilot CLI with Claude, DeepSeek and Kimi).
 
 ## Building
 
