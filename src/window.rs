@@ -225,20 +225,19 @@ mod imp {
                                 imp.trip_start_us.set(now_us);
                                 imp.trip_last_us.set(now_us);
                             }
-                            // Count only while moving so red lights and GPS
-                            // standstill jitter don't poison distance/average.
-                            if data.speed_kmh >= 3.0 {
-                                let last = imp.trip_last_us.get();
-                                imp.trip_last_us.set(now_us);
-                                if last != 0 {
-                                    let dt_h = (now_us - last).max(0) as f64 / 3.6e12;
-                                    if dt_h < 0.01 { // discard gaps > 36 s (signal loss)
-                                        imp.trip_dist_km.set(imp.trip_dist_km.get() + data.speed_kmh * dt_h);
-                                    }
-                                }
-                                if data.speed_kmh > imp.trip_max_kmh.get() {
-                                    imp.trip_max_kmh.set(data.speed_kmh);
-                                }
+                            let last = imp.trip_last_us.get();
+                            imp.trip_last_us.set(now_us);
+                            // µs → hours: 3600 s × 1e6 µs.
+                            let dt_h = (now_us - last).max(0) as f64 / 3.6e9;
+                            // Below 3 km/h GPS jitter reads as phantom motion,
+                            // so count those samples as 0; also discard long
+                            // gaps (signal loss) instead of integrating across.
+                            let moving_speed = if data.speed_kmh >= 3.0 { data.speed_kmh } else { 0.0 };
+                            if dt_h < 0.01 {
+                                imp.trip_dist_km.set(imp.trip_dist_km.get() + moving_speed * dt_h);
+                            }
+                            if data.speed_kmh > imp.trip_max_kmh.get() {
+                                imp.trip_max_kmh.set(data.speed_kmh);
                             }
                         }
 
@@ -756,12 +755,14 @@ fn draw_info_labels(
 
     // ── Trip (tap to reset) ────────────────────────────────────────────────
     if trip_s >= 0 {
-        let (dist, max, unit) = if use_mph {
-            (trip_km * 0.621_371, trip_max * 0.621_371, "mph")
+        let (dist, avg, max, unit) = if use_mph {
+            let d = trip_km * 0.621_371;
+            let a = if trip_s > 0 { d / (trip_s as f64 / 3600.0) } else { 0.0 };
+            (d, a, trip_max * 0.621_371, "mph")
         } else {
-            (trip_km, trip_max, "km/h")
+            let a = if trip_s > 0 { trip_km / (trip_s as f64 / 3600.0) } else { 0.0 };
+            (trip_km, a, trip_max, "km/h")
         };
-        let avg = if trip_s > 0 { dist / (trip_s as f64 / 3600.0) } else { 0.0 };
         let trip_str = format!(
             "Trip {:02}:{:02}:{:02}  {:.1} {}  Ø {:.0}  max {:.0} {}",
             trip_s / 3600, (trip_s % 3600) / 60, trip_s % 60,
