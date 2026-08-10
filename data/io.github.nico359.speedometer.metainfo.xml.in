@@ -30,29 +30,41 @@
 
   <translation type="gettext">speedometer</translation>
   <launchable type="desktop-id">io.github.nico359.speedometer.desktop</launchable>
+  <categories>
+    <category>Utility</category>
+  </categories>
   <content_rating type="oars-1.1" />
 
   <screenshots>
         <screenshot type="default">
-            <caption>Speedometer portrait</caption>
-            <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/portrait.png</image>
+            <caption>Speedometer desktop</caption>
+            <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/desktop.png</image>
         </screenshot>
         <screenshot>
-            <caption>Speedometer with G-Force meter</caption>
-            <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/accelerometer.png</image>
-        </screenshot>
-        <screenshot>
-            <caption>Only network based location</caption>
-            <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/no_fix.png</image>
-        </screenshot>
-        <screenshot>
-            <caption>Speedometer landscape</caption>
+            <caption>Mobile landscape</caption>
             <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/landscape.png</image>
+        </screenshot>
+        <screenshot>
+            <caption>Mobile portrait</caption>
+            <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/portrait.png</image>
         </screenshot>
     </screenshots>
 
 
   <releases>
+    <release version="1.0.0" date="2026-08-10">
+      <description translate="no">
+        <p>First stable release</p>
+        <ul>
+          <li>Decided this is the point a 1.0.0 release makes sense</li>
+          <li>Dropped the accelerometer because it was too (device) specific</li>
+          <li>Added trip stats with max speed</li>
+          <li>Added ability to copy coordinates</li>
+          <li>Updated Rust crates</li>
+          <li>Minor layout changes</li>
+        </ul>
+      </description>
+    </release
     <release version="0.3.1" date="2026-07-25">
       <description translate="no">
         <p>Accelerometer stability</p>
