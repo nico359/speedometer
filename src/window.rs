@@ -328,24 +328,24 @@ fn info_row_at(w: f64, h: f64, _x: f64, y: f64) -> Option<InfoRow> {
         let size = (w / 2.0 * 0.90).min(h * 0.90);
         (h * 0.40, text_scale(size, w) * 0.075)
     } else {
-        let top_margin = h * 0.17;
-        let bot_margin = h * 0.22;
+        let top_margin = h * 0.12;
+        let bot_margin = h * 0.26;
         let usable_h   = h - top_margin - bot_margin;
         let size = w.min(usable_h / 0.84);
         let cy = top_margin + usable_h / 2.0;
         let panel_top = cy + size * 0.42 + size * 0.038 * 1.2 + size * 0.06;
         let band_center_y = (panel_top + h) / 2.0;
-        (band_center_y - text_scale(size, w) * 0.075 * 1.75, text_scale(size, w) * 0.075)
+        (band_center_y - text_scale(size, w) * 0.075 * 2.5, text_scale(size, w) * 0.075)
     };
 
-    // Coordinates occupy rows 1–2, trip row 3. Half a row of slack on top.
+    // Coordinates occupy rows 1–2, trip rows 3–4. Half a row of slack on top.
     let rel = y - (top + row_gap * 0.5);
     if rel < 0.0 {
         return None;
     }
     match (rel / row_gap) as u32 {
         0 | 1 => Some(InfoRow::Coordinates),
-        2 => Some(InfoRow::Trip),
+        2 | 3 => Some(InfoRow::Trip),
         _ => None,
     }
 }
@@ -401,10 +401,10 @@ fn draw_portrait(
     w: f64,
     h: f64,
 ) {
-    // top_margin is sized generously so the GPS block (dot + two text lines)
-    // never overlaps the dial even on near-square windows.
-    let top_margin = h * 0.17;
-    let bot_margin = h * 0.22;
+    // top_margin covers the GPS block (dot + up to three text lines);
+    // bot_margin hosts the info rows + two trip rows.
+    let top_margin = h * 0.12;
+    let bot_margin = h * 0.26;
     let usable_h   = h - top_margin - bot_margin;
 
     // size drives every dial dimension; cap it so the dial never overflows
@@ -430,8 +430,8 @@ fn draw_portrait(
 
     let band_center_y = (panel_top + h) / 2.0;
 
-    // Info labels fill the bottom band (3 rows + trip row → centre on 3.5 gaps).
-    let text_top = band_center_y - row_gap * 1.75;
+    // Info labels fill the bottom band (3 info rows + 2 trip rows).
+    let text_top = band_center_y - row_gap * 2.5;
     draw_info_labels(altitude, latitude, longitude, has_fix, accuracy, use_mph, trip_s, trip_km, trip_max, cr, cx, text_top, row_gap, text_scale(size, w));
 }
 
@@ -753,7 +753,7 @@ fn draw_info_labels(
         cr.show_text(&lon_str).ok();
     }
 
-    // ── Trip (tap to reset) ────────────────────────────────────────────────
+    // ── Trip (tap to reset) — two rows so long values can't clip ────────
     if trip_s >= 0 {
         let (dist, avg, max, unit) = if use_mph {
             let d = trip_km * 0.621_371;
@@ -763,21 +763,26 @@ fn draw_info_labels(
             let a = if trip_s > 0 { trip_km / (trip_s as f64 / 3600.0) } else { 0.0 };
             (trip_km, a, trip_max, "km/h")
         };
-        let trip_str = format!(
-            "Trip {:02}:{:02}:{:02}  {:.1} {}  Ø {:.0}  max {:.0} {}",
+        let row1 = format!(
+            "Trip {:02}:{:02}:{:02}   {:.1} {}",
             trip_s / 3600, (trip_s % 3600) / 60, trip_s % 60,
-            dist, if use_mph { "mi" } else { "km" }, avg, max, unit,
+            dist, if use_mph { "mi" } else { "km" },
         );
-        cr.set_font_size(size * 0.042);
-        cr.set_source_rgb(0.50, 0.52, 0.56);
-        if let Ok(ext) = cr.text_extents(&trip_str) {
-            let tx = cx - ext.width() / 2.0 - ext.x_bearing();
-            cr.move_to(tx, panel_top + row_gap * 3.0);
-            cr.show_text(&trip_str).ok();
-            // Reset affordance after the text.
-            cr.set_source_rgb(0.42, 0.44, 0.48);
-            cr.move_to(tx + ext.x_bearing() + ext.width() + row_gap * 0.4, panel_top + row_gap * 3.0);
-            cr.show_text("↺").ok();
+        let row2 = format!("Ø {:.0}   max {:.0} {}", avg, max, unit);
+        cr.set_font_size(size * 0.046);
+        for (i, row) in [&row1, &row2].iter().enumerate() {
+            cr.set_source_rgb(0.50, 0.52, 0.56);
+            if let Ok(ext) = cr.text_extents(*row) {
+                let ty = panel_top + row_gap * (3.0 + i as f64);
+                let tx = cx - ext.width() / 2.0 - ext.x_bearing();
+                cr.move_to(tx, ty);
+                cr.show_text(row).ok();
+                // Reset affordance after the second row.
+                if i == 1 {
+                    cr.set_source_rgb(0.42, 0.44, 0.48);
+                    cr.move_to(tx + ext.x_bearing() + ext.width() + row_gap * 0.4, ty);
+                    cr.show_text("↺").ok();
+                }            }
         }
     }
 }
