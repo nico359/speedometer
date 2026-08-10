@@ -64,7 +64,7 @@
           <li>Minor layout changes</li>
         </ul>
       </description>
-    </release
+    </release>
     <release version="0.3.1" date="2026-07-25">
       <description translate="no">
         <p>Accelerometer stability</p>
