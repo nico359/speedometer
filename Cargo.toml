@@ -1,11 +1,11 @@
 [package]
 name = "speedometer"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 
 [dependencies]
-gettext-rs = { version = "0.7", features = ["gettext-system"] }
-gtk = { version = "0.9", package = "gtk4", features = ["gnome_47"] }
+gettext-rs = { version = "0.8", features = ["gettext-system"] }
+gtk = { version = "0.11", package = "gtk4", features = ["gnome_50"] }
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "location"] }
 async-channel = "2"
 tokio = { version = "1", features = ["rt", "macros"] }
@@ -13,10 +13,11 @@ futures-util = "0.3"
 
 [dependencies.adw]
 package = "libadwaita"
-version = "0.7"
-features = ["v1_6"]
+version = "0.9"
+features = ["v1_9"]
 
 [profile.release]
 strip = true
 lto = true
-opt-level = "s"
+codegen-units = 1
+opt-level = 3

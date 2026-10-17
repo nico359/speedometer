@@ -30,7 +30,7 @@ Inspired by [MOVEns](https://gitlab.com/_wilfridd/movens), an Ubuntu Touch App b
 
 ## AI Disclosure
 
-This application was built with the assistance of AI (GitHub Copilot CLI with Claude, DeepSeek and Kimi).
+This application was built with the assistance of AI (GitHub Copilot CLI with Claude, DeepSeek and Kimi, and OpenCode with DeepSeek).
 
 ## Building
 

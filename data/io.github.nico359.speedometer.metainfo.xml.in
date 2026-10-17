@@ -38,20 +38,30 @@
   <screenshots>
         <screenshot type="default">
             <caption>Speedometer desktop</caption>
-            <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/desktop.png</image>
+            <image>https://raw.githubusercontent.com/nico359/speedometer/v1.0.0/data/desktop.png</image>
         </screenshot>
         <screenshot>
             <caption>Mobile landscape</caption>
-            <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/landscape.png</image>
+            <image>https://raw.githubusercontent.com/nico359/speedometer/v1.0.0/data/landscape.png</image>
         </screenshot>
         <screenshot>
             <caption>Mobile portrait</caption>
-            <image>https://raw.githubusercontent.com/nico359/speedometer/refs/heads/main/data/portrait.png</image>
+            <image>https://raw.githubusercontent.com/nico359/speedometer/v1.0.0/data/portrait.png</image>
         </screenshot>
     </screenshots>
 
 
   <releases>
+    <release version="1.0.1" date="2026-10-17">
+      <description translate="no">
+        <p>Runtime and dependency refresh.</p>
+        <ul>
+          <li>Updated to the GNOME 51 runtime</li>
+          <li>Refreshed Rust dependencies and optimized the release build</li>
+          <li>Improved AppStream metadata for software centers</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-08-10">
       <description translate="no">
         <p>First stable release</p>

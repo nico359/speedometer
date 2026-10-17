@@ -121,8 +121,12 @@ impl SpeedometerApplication {
             .application_icon("io.github.nico359.speedometer")
             .developer_name("nico359")
             .version(VERSION)
-            .developers(vec!["nico359", "GitHub Copilot CLI (Claude, DeepSeek)"])
-            .comments("A GPS speedometer for mobile Linux.\n\nBuilt with the assistance of AI (GitHub Copilot CLI, powered by Claude and DeepSeek).")
+            .developers(vec![
+                "nico359",
+                "GitHub Copilot CLI (Claude, DeepSeek, Kimi)",
+                "OpenCode (DeepSeek)",
+            ])
+            .comments("A GPS speedometer for mobile Linux.\n\nBuilt with the assistance of AI (GitHub Copilot CLI with Claude, DeepSeek and Kimi, and OpenCode with DeepSeek).")
             .website("https://github.com/nico359/speedometer")
             .issue_url("https://github.com/nico359/speedometer/issues")
             .license_type(gtk::License::Gpl30)
